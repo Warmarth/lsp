@@ -30,10 +30,10 @@ Create a `.env` file in the project root. Use the same `JWT_SECRET_KEY` as the F
 
 ```dotenv
 HOST=127.0.0.1
-PORT=3000
+PORT=4000
 JWT_SECRET_KEY=replace-with-the-flask-backend-secret
-# Optional: comma-separated browser origins, for example http://localhost:5173
-ALLOWED_ORIGIN=http://localhost:5173
+# Optional: comma-separated browser origins, for example the Folio frontend
+ALLOWED_ORIGIN=http://localhost:3000
 ```
 
 Start the service:
@@ -62,7 +62,7 @@ node make-token.js 1 1h
 
 `make-token.js` prints a token for user `1` that expires in one hour. Use only for local development; production tokens should be issued by the Flask backend. Do not commit `.env` or share tokens.
 
-After connection, the server sends a `workspace` message containing the exact file URI the client should open. Use that URI in LSP document messages. LSP messages are JSON encoded inside WebSocket frames; the server owns the language-server initialization and lifecycle. It responds to `run` with `run-output` and `run-done` messages, but does not execute the submitted code.
+After connection, the server sends a `workspace` message containing the exact file URI the client should open. Use that URI in LSP document messages. Only `textDocument/didOpen`, `textDocument/didChange` and `textDocument/hover` for that file are accepted; everything else is refused, because language servers can also read other files and run programs. To support a new editor feature, add its method to `ALLOWED_METHODS` in `lsp.js`. LSP messages are JSON encoded inside WebSocket frames; the server owns the language-server initialization and lifecycle. It responds to `run` with `run-output` and `run-done` messages, but does not execute the submitted code.
 
 ## Configuration
 
@@ -71,7 +71,7 @@ All settings are read from `.env` (which is loaded at startup) or the process en
 | Variable | Default | Description |
 | --- | --- | --- |
 | `HOST` | `127.0.0.1` | Address for the HTTP and WebSocket server to bind to. |
-| `PORT` | `3000` | HTTP and WebSocket listening port. |
+| `PORT` | `4000` | HTTP and WebSocket listening port. |
 | `JWT_SECRET_KEY` | Required | Shared HS256 signing secret used to verify Flask access tokens. The service exits at startup if missing. |
 | `ALLOWED_ORIGIN` | Empty | Optional comma-separated list of allowed browser `Origin` values. When empty, no origin allowlist is applied. |
 | `WORKSPACE_DIR` | `./workspaces` | Root directory for per-user language workspaces. |
@@ -81,7 +81,7 @@ All settings are read from `.env` (which is loaded at startup) or the process en
 | `MAX_MESSAGES_PER_SEC` | `100` | Maximum incoming WebSocket messages per second per connection. |
 | `IDLE_MINUTES` | `30` | Close a connection after this many minutes without client messages. |
 
-The Dockerfile exposes port `4000`, while the application defaults to `3000`; set `PORT=4000` when running the image with the default port mapping.
+If a language server cannot start or stops, the connection is closed with code `1011`.
 
 ## Docker
 
@@ -95,9 +95,8 @@ Run it with a JWT secret and a host port mapped to the container's port 4000:
 
 ```sh
 docker run --rm -p 4000:4000 \
-  -e PORT=4000 \
   -e JWT_SECRET_KEY=replace-with-the-flask-backend-secret \
-  -e ALLOWED_ORIGIN=http://localhost:5173 \
+  -e ALLOWED_ORIGIN=http://localhost:3000 \
   lsp-websocket
 ```
 
@@ -106,6 +105,6 @@ The image runs as the non-root `node` user. Persist `/app/workspaces` with a vol
 ## Development notes
 
 - Go workspaces are initialized with a `go.mod` if needed. The service creates `main.go` for Go and `main.py`, `main.js`, or `main.ts` for the other languages when their workspace file does not exist.
-- JavaScript and TypeScript workspaces receive a minimal `jsconfig.json` or `tsconfig.json` if one is absent.
+- JavaScript and TypeScript workspaces receive a minimal `jsconfig.json` or `tsconfig.json`, rewritten on each connection. Node's types are included, so imports such as `fs` are recognised.
 - The HTTP server has no application routes beyond its plain-text health response.
 - `npm test` is a placeholder and currently exits with an error because no test suite is configured.

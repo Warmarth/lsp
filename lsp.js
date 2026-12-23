@@ -19,6 +19,20 @@ function localBin(name, dir) {
   return fs.existsSync(full) ? full : name;
 }
 
+// The only messages the Folio editor sends. Everything else is refused, because language servers
+// also accept commands that read other files or run programs on this machine.
+const ALLOWED_METHODS = new Set([
+  "textDocument/didOpen",
+  "textDocument/didChange",
+  "textDocument/hover",
+]);
+
+// Language servers don't need our settings, and must not see the login secret.
+function childEnv() {
+  const { JWT_SECRET_KEY, ...rest } = process.env;
+  return rest;
+}
+
 function ensureFile(file, text) {
   if (!fs.existsSync(file)) fs.writeFileSync(file, text);
 }
@@ -47,8 +61,9 @@ function ensureGoMod(root) {
   console.log("Created go.mod");
 }
 
+// Rewritten on every connection, so existing workspaces pick up changes made here.
 const tsconfig = (name) => (root) =>
-  ensureFile(
+  fs.writeFileSync(
     path.join(root, name),
     JSON.stringify(
       {
@@ -57,6 +72,10 @@ const tsconfig = (name) => (root) =>
           strict: true,
           target: "ES2022",
           module: "commonjs",
+          lib: ["ES2022"], // programs run in Node, not a browser
+          // Node's own types, so `import * as fs from "fs"` is not reported as an error.
+          typeRoots: [path.join(__dirname, "node_modules", "@types")],
+          types: ["node"],
         },
       },
       null,
@@ -143,7 +162,11 @@ function createLspSession(lang, ws, userId) {
   const INIT_ID = "server-init";
   const command = isWin ? `"${cfg.command}"` : cfg.command;
   console.log(tag, "starting:", cfg.command);
-  const proc = spawn(command, cfg.args, { cwd: rootPath, shell: isWin });
+  const proc = spawn(command, cfg.args, {
+    cwd: rootPath,
+    shell: isWin,
+    env: childEnv(),
+  });
 
   let buffer = Buffer.alloc(0);
   let ready = false;
@@ -153,11 +176,18 @@ function createLspSession(lang, ws, userId) {
   let docOpen = false;
   const queue = [];
 
-  proc.on("error", (err) =>
-    console.error(tag, `failed to start ${cfg.command}:`, err.message),
-  );
-  proc.on("exit", (code) =>
-    console.log(tag, "language server exited with code", code),
+  // Tell the browser when checks stop working, instead of leaving it "connected" to nothing.
+  proc.on("error", (err) => {
+    console.error(tag, `failed to start ${cfg.command}:`, err.message);
+    ws.close(1011, "Language server unavailable");
+  });
+  proc.on("exit", (code) => {
+    console.log(tag, "language server exited with code", code);
+    ws.close(1011, "Language server stopped");
+  });
+  // Writing to a process that has just died must not crash the whole service.
+  proc.stdin.on("error", (err) =>
+    console.warn(tag, "could not write to language server:", err.message),
   );
   proc.stderr.on("data", (d) =>
     console.log(tag, "stderr:", d.toString().trim()),
@@ -225,14 +255,18 @@ function createLspSession(lang, ws, userId) {
           id: msg.id,
           result: (msg.params.items || []).map(() => ({})),
         });
-        return true;
+        return;
       case "window/workDoneProgress/create":
       case "client/registerCapability":
       case "client/unregisterCapability":
         sendToLsp({ jsonrpc: "2.0", id: msg.id, result: null });
-        return true;
+        return;
       default:
-        return false;
+        sendToLsp({
+          jsonrpc: "2.0",
+          id: msg.id,
+          error: { code: -32601, message: "Not supported" },
+        });
     }
   }
 
@@ -248,7 +282,7 @@ function createLspSession(lang, ws, userId) {
           : "";
       console.log(tag, "->", msg.method + text);
     }
-    if (msg.method && msg.id !== undefined && handleServerRequest(msg)) return;
+    if (msg.method && msg.id !== undefined) return handleServerRequest(msg);
     if (msg.method === "textDocument/publishDiagnostics") {
       console.log(
         tag,
@@ -303,33 +337,43 @@ function createLspSession(lang, ws, userId) {
       case "shutdown":
       case "exit":
         return; // the server owns the lifecycle
+    }
 
+    // Only the editor's own messages, and only about this user's own file.
+    if (
+      !ALLOWED_METHODS.has(msg.method) ||
+      msg.params?.textDocument?.uri !== fileUri
+    ) {
+      console.warn(tag, "refused message:", String(msg.method).slice(0, 100));
+      if (msg.method && msg.id !== undefined)
+        sendToBrowser({
+          jsonrpc: "2.0",
+          id: msg.id,
+          error: { code: -32601, message: "Not allowed" },
+        });
+      return;
+    }
+
+    switch (msg.method) {
       case "textDocument/didOpen":
-        if (msg.params.textDocument.uri === fileUri) {
-          if (!docOpen) {
-            docOpen = true; // first open: forward as-is, browser text is the source of truth
-            docVersion = msg.params.textDocument.version;
-            break;
-          }
-          msg = {
-            jsonrpc: "2.0",
-            method: "textDocument/didChange",
-            params: {
-              textDocument: { uri: fileUri, version: ++docVersion },
-              contentChanges: [{ text: msg.params.textDocument.text }],
-            },
-          };
+        if (!docOpen) {
+          docOpen = true; // first open: forward as-is, browser text is the source of truth
+          docVersion = msg.params.textDocument.version;
+          break;
         }
+        msg = {
+          jsonrpc: "2.0",
+          method: "textDocument/didChange",
+          params: {
+            textDocument: { uri: fileUri, version: ++docVersion },
+            contentChanges: [{ text: msg.params.textDocument.text }],
+          },
+        };
         break;
 
       case "textDocument/didChange":
-        if (msg.params.textDocument.uri === fileUri) {
-          docVersion = Math.max(
-            docVersion + 1,
-            msg.params.textDocument.version,
-          );
-          msg.params.textDocument.version = docVersion;
-        }
+        docVersion = Math.max(docVersion + 1, msg.params.textDocument.version);
+        msg.params.textDocument.version = docVersion;
         break;
     }
 

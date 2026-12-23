@@ -10,6 +10,7 @@
   "keywords": [],
   "type": "commonjs",
   "dependencies": {
+    "@types/node": "^24.19.5",
     "jsonwebtoken": "^9.0.3",
     "pyright": "^1.1.414",
     "typescript": "^5.9.3",
